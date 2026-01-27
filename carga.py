@@ -1,126 +1,117 @@
-import os
 import pandas as pd
-from app import create_app # Importa a função de criação do app
-from models import db, Microdado
-from sqlalchemy.exc import SQLAlchemyError
-from utils.log import setup_logger # Importa o logger
+from database import SessionLocal, engine
+from models import Base, MicrodadosCenso
+from utils.log import logger
 
-logger = setup_logger('carga_dados')
 
-# Colunas que serão lidas do CSV e carregadas no banco
-COLUNAS_INTERESSE = [
-    'NU_ANO_CENSO', 'CO_ENTIDADE', 'NO_ENTIDADE', 
-    'CO_REGIAO', 'NO_REGIAO', 'CO_UF', 'SG_UF', 'NO_UF', 'CO_MUNICIPIO', 'NO_MUNICIPIO', 
-    'CO_MESORREGIAO', 'NO_MESORREGIAO', 'CO_MICRORREGIAO', 'NO_MICRORREGIAO',
-    'QT_MAT_BAS', 'QT_MAT_PROF', 'QT_MAT_EJA', 'QT_MAT_ESP', 'QT_MAT_FUND', 
-    'QT_MAT_INF', 'QT_MAT_MED', 'QT_MAT_ZR_NA', 'QT_MAT_ZR_RUR', 'QT_MAT_ZR_URB'
-]
+def carregar_dados():
+    logger.info("Criando tabelas no banco de dados (se não existirem)...")
+    Base.metadata.create_all(bind=engine)
 
-# Colunas de matrícula para cálculo de QT_MAT_TOTAL
-COLUNAS_MATRICULA = [
-    'QT_MAT_BAS', 'QT_MAT_PROF', 'QT_MAT_EJA', 'QT_MAT_ESP', 'QT_MAT_FUND', 
-    'QT_MAT_INF', 'QT_MAT_MED', 'QT_MAT_ZR_NA', 'QT_MAT_ZR_RUR', 'QT_MAT_ZR_URB'
-]
+    session = SessionLocal()
 
-def carregar_dados_censo(ano):
-    """Carrega e processa os microdados de um ano específico para todo o Brasil."""
-    
-    # Define o caminho do arquivo CSV na pasta data/
-    caminho_arquivo = os.path.join(
-        os.path.dirname(__file__), 
-        'data', 
-        f'microdados_ed_basica_{ano}.csv'
-    )
-    
-    if not os.path.exists(caminho_arquivo):
-        logger.error(f"Arquivo não encontrado: {caminho_arquivo}")
-        return
-        
-    logger.info(f"Iniciando leitura do arquivo: {caminho_arquivo}")
+    anos = [2022, 2023, 2024]
 
-    try:
-        # Define os tipos de dados para evitar conversões indesejadas
-        custom_dtypes = {
-            # CO_ENTIDADE deve ser string para evitar perda de precisão em códigos longos
-            'CO_ENTIDADE': 'str',
-            # Colunas de Matrícula (Contagens)
-            **{col: 'Int64' for col in COLUNAS_MATRICULA},
-            # Outros códigos numéricos
-            'NU_ANO_CENSO': 'Int64', 'CO_REGIAO': 'Int64', 'CO_UF': 'Int64', 
-            'CO_MUNICIPIO': 'Int64', 'CO_MESORREGIAO': 'Int64', 'CO_MICRORREGIAO': 'Int64'
-        }
+    for ano in anos:
+        try:
+            caminho_csv = f"data/microdados_ed_basica_{ano}.csv"
+            logger.info(f"Carregando arquivo: {caminho_csv}")
 
-        # Leitura inicial das colunas necessárias
-        df = pd.read_csv(
-            caminho_arquivo, 
-            sep=';', # <--- CORREÇÃO CRÍTICA DO DELIMITADOR
-            encoding='latin1', 
-            usecols=COLUNAS_INTERESSE, 
-            dtype=custom_dtypes, 
-            low_memory=False
-        )
-        
-        # 1. Agrupamento por Instituição de Ensino (IE) para somar matrículas
-        # O CO_ENTIDADE e o NU_ANO_CENSO formam a chave para a agregação
-        df_agrupado = df.groupby(['CO_ENTIDADE', 'NU_ANO_CENSO']).agg({
-            col: 'sum' for col in COLUNAS_MATRICULA
-        }).reset_index()
-        
-        # 2. Re-adquirir dados de identificação e geográficos (usando drop_duplicates)
-        cols_id_geo = [col for col in COLUNAS_INTERESSE if col not in COLUNAS_MATRICULA]
-        df_geo = df.drop_duplicates(subset=['CO_ENTIDADE', 'NU_ANO_CENSO'])[cols_id_geo]
-        
-        # Merge e tratamento de NaNs
-        df_final = pd.merge(
-            df_agrupado, 
-            df_geo, 
-            on=['CO_ENTIDADE', 'NU_ANO_CENSO'], 
-            how='left'
-        ).fillna(0) 
+            df = pd.read_csv(
+                caminho_csv,
+                sep=";",
+                encoding="latin-1",
+                low_memory=False
+            )
 
-        # 3. Cálculo do campo qt_mat_total (REQUISITO: computado na carga)
-        # Converte as colunas de matrícula para tipo numérico antes da soma, 
-        # forçando NaNs a 0 se o fillna(0) acima não foi suficiente.
-        for col in COLUNAS_MATRICULA:
-            df_final[col] = pd.to_numeric(df_final[col], errors='coerce').fillna(0).astype(int)
+            # Padronizar nomes das colunas
+            df.columns = [col.lower() for col in df.columns]
 
-        df_final['QT_MAT_TOTAL'] = df_final[COLUNAS_MATRICULA].sum(axis=1)
+            # Garantir colunas que não existem em todos os anos
+            colunas_opcionais = [
+                "qt_mat_zr_na",
+                "qt_mat_zr_rur",
+                "qt_mat_zr_urb"
+            ]
 
-        # 4. Preparação e inserção no banco de dados
-        # Renomeia as colunas do DataFrame para minúsculas (padrão do modelo DB)
-        df_final.columns = [c.lower() for c in df_final.columns]
-        
-        logger.info(f"Iniciando inserção de {len(df_final)} IEs no banco de dados para o ano {ano}...")
-        
-        objetos_microdado = []
-        cols_modelo = [c.key for c in Microdado.__table__.columns if c.key != 'id']
+            for col in colunas_opcionais:
+                if col not in df.columns:
+                    df[col] = 0
 
-        for _, row in df_final.iterrows():
-            data_dict = row.to_dict()
-            objeto_data = {col: data_dict.get(col) for col in cols_modelo}
-            objetos_microdado.append(Microdado(**objeto_data))
+            # Substituir NaN por 0 nas colunas numéricas
+            colunas_matriculas = [
+                "qt_mat_bas",
+                "qt_mat_prof",
+                "qt_mat_eja",
+                "qt_mat_esp",
+                "qt_mat_fund",
+                "qt_mat_inf",
+                "qt_mat_med",
+                "qt_mat_zr_na",
+                "qt_mat_zr_rur",
+                "qt_mat_zr_urb",
+            ]
 
-        db.session.bulk_save_objects(objetos_microdado)
-        db.session.commit()
-        logger.info(f"Dados do ano {ano} inseridos com sucesso!")
+            for col in colunas_matriculas:
+                if col in df.columns:
+                    df[col] = df[col].fillna(0)
 
-    except SQLAlchemyError as e:
-        logger.error(f"Erro de banco de dados ao carregar dados do ano {ano}: {e}", exc_info=True)
-        db.session.rollback()
-    except Exception as e:
-        logger.error(f"Erro geral ao carregar dados do ano {ano}: {e}", exc_info=True)
-        db.session.rollback()
+            # Calcular QT_MAT_TOTAL (obrigatório na carga)
+            df["qt_mat_total"] = (
+                df["qt_mat_bas"] +
+                df["qt_mat_prof"] +
+                df["qt_mat_eja"] +
+                df["qt_mat_esp"] +
+                df["qt_mat_fund"] +
+                df["qt_mat_inf"] +
+                df["qt_mat_med"]
+            )
 
-if __name__ == '__main__':
-    app = create_app() 
-    with app.app_context():
-        # Limpa e recria as tabelas para garantir o novo schema
-        db.drop_all()
-        db.create_all()
-        logger.info("Tabelas recriadas no banco de dados.")
+            registros = []
 
-        anos = [2022, 2023, 2024]
-        for ano in anos:
-            carregar_dados_censo(ano)
+            for _, row in df.iterrows():
+                registros.append(
+                    MicrodadosCenso(
+                        co_entidade=row.get("co_entidade"),
+                        no_entidade=row.get("no_entidade"),
+                        nu_ano_censo=row.get("nu_ano_censo"),
+                        co_regiao=row.get("co_regiao"),
+                        no_regiao=row.get("no_regiao"),
+                        co_uf=row.get("co_uf"),
+                        sg_uf=row.get("sg_uf"),
+                        no_uf=row.get("no_uf"),
+                        co_municipio=row.get("co_municipio"),
+                        no_municipio=row.get("no_municipio"),
+                        co_mesorregiao=row.get("co_mesorregiao"),
+                        no_mesorregiao=row.get("no_mesorregiao"),
+                        co_microrregiao=row.get("co_microrregiao"),
+                        no_microrregiao=row.get("no_microrregiao"),
+                        qt_mat_bas=row.get("qt_mat_bas"),
+                        qt_mat_prof=row.get("qt_mat_prof"),
+                        qt_mat_eja=row.get("qt_mat_eja"),
+                        qt_mat_esp=row.get("qt_mat_esp"),
+                        qt_mat_fund=row.get("qt_mat_fund"),
+                        qt_mat_inf=row.get("qt_mat_inf"),
+                        qt_mat_med=row.get("qt_mat_med"),
+                        qt_mat_zr_na=row.get("qt_mat_zr_na"),
+                        qt_mat_zr_rur=row.get("qt_mat_zr_rur"),
+                        qt_mat_zr_urb=row.get("qt_mat_zr_urb"),
+                        qt_mat_total=row.get("qt_mat_total"),
+                    )
+                )
 
-        logger.info("Processo de carga de dados finalizado.")
+            session.bulk_save_objects(registros)
+            session.commit()
+
+            logger.info(f"Dados do ano {ano} carregados com sucesso!")
+
+        except Exception as e:
+            session.rollback()
+            logger.error(f"Erro ao carregar dados do ano {ano}: {e}")
+
+    session.close()
+    logger.info("Carga finalizada com sucesso.")
+
+
+if __name__ == "__main__":
+    carregar_dados()
